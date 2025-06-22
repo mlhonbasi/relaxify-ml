@@ -1,0 +1,14 @@
+# Pipeline'dan çekilen/üretilen veri ve eğitilmiş modeller — commit edilmez.
+# Gerçek kullanıcı verisi içerdiğinden ve pull_data.py/train_model.py ile
+# yeniden üretilebildiğinden burada tutulmaz.
+*.csv
+*.pkl
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Gerçek veritabanı bilgileri — .env.example'a bak
+.env
