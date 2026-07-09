@@ -73,7 +73,7 @@ Veri çekme script'leri veritabanına doğrudan `psycopg2` ile bağlanır;
 ## Proje Yapısı
 
 ```
-relaxify_ai/
+relaxify-ml/
 ├── app.py                          # Flask API — /predict, /predict-stress, /reload-*
 ├── requirements.txt
 ├── .env.example                    # Beklenen ortam değişkenleri (gerçek .env git'e dahil değil)
