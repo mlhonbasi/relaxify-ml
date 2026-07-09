@@ -1,4 +1,4 @@
-# Relaxify AI
+# Relaxify ML
 
 ![Python](https://img.shields.io/badge/Python-3-3776AB.svg)
 ![Flask](https://img.shields.io/badge/Flask-API-black.svg)
