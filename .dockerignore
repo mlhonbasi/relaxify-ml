@@ -1,0 +1,8 @@
+*.csv
+*.pyc
+.env
+.git/
+.venv/
+__pycache__/
+artifacts/
+venv/
