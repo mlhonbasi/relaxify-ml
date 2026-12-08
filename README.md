@@ -90,6 +90,7 @@ relaxify-ml/
 ├── pipeline.py                     # Eğitim hatları (pull → prepare → train)
 ├── train.py                        # Eğitimi komut satırından çalıştırma
 ├── settings.py                     # Ortak ayarlar: artifacts klasörü, DB bağlantısı
+├── synthetic_data.py               # Davranış varsayımlarıyla sentetik kullanıcı verisi üretir
 ├── Dockerfile
 ├── requirements.txt
 ├── .env.example                    # Beklenen ortam değişkenleri (gerçek .env git'e dahil değil)
@@ -140,6 +141,39 @@ Docker ile çalıştırmak için `relaxify-backend` reposundaki
 Varsayılan olarak `http://localhost:5000` üzerinde ayağa kalkar —
 `relaxify-backend`'in `StressPredictionService`/`RecommendationController`
 tarafından beklenen adres budur.
+
+## Sentetik veri
+
+Gerçek kullanıcı verisi olmadan modelleri eğitip değerlendirebilmek için
+`synthetic_data.py` veritabanına sentetik kullanıcılar ve geçmişlerini yazar
+(stres testleri, içerik kullanımları, geri bildirimler, meditasyon adım ve
+odak kaybı logları, favoriler, hedefler).
+
+Veri rastgele değil, açıkça yazılmış davranış varsayımlarıyla üretilir:
+
+- Her kullanıcının bir **personası** var (yoğun çalışan, öğrenci, sabah
+  meditasyonu yapan, uykusuz, ara sıra kullanan): temel stres seviyesi,
+  aktif olduğu saatler, kategori tercihleri ve içeriklerden gördüğü fayda
+  buna göre değişir.
+- Günlük stres gizli bir değişkendir: kişisel taban + hafta içi/sonu etkisi +
+  dönemsel yoğunluk (örn. sınav haftası) + gürültü − düzenli kullanımın
+  birikmiş faydası. PSS-10 skoru bunun gürültülü bir ölçümüdür.
+- İçerik seçimi bağlama bağlıdır: stres yüksekken nefes ve meditasyon, gece
+  uyku içerikleri, mesai saatinde odak içerikleri, hafta sonu oyunlar.
+  Kişisel zevk ve %10 keşif davranışı gürültü olarak eklenir.
+
+Varsayımlar dosyanın başında tablolar halinde durur. Aynı `--seed` aynı veriyi
+üretir. Sentetik hesapların e-postaları `@synthetic.relaxify` ile biter
+(şifre `Test1234!`) ve tek komutla silinebilir.
+
+```sh
+python synthetic_data.py                  # 200 kullanıcı, 56 gün
+python synthetic_data.py --users 300 --days 84 --seed 7
+python synthetic_data.py --delete         # sentetik veriyi sil
+```
+
+Docker'daki veritabanına yerelden yazmak için `.env`'de `DB_HOST=localhost`,
+`DB_PORT=5433`, `DB_USER=relaxify` kullanın.
 
 ## Notlar
 
