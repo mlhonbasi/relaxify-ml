@@ -3,6 +3,7 @@
 # yeniden üretilebildiğinden burada tutulmaz.
 *.csv
 *.pkl
+artifacts/
 
 # Python
 __pycache__/
