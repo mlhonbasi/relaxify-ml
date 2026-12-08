@@ -13,6 +13,8 @@ Varsayımlar (özet):
   * PSS-10 testi birkaç günde bir çözülür; skor gizli stresin gürültülü bir ölçümüdür (0–40).
   * İçerik seçimi o anki strese, saate ve güne bağlıdır: stres yüksekken nefes ve
     meditasyon, gece uyku içerikleri, hafta sonu oyunlar, mesai saatinde odak içerikleri.
+  * İnsanların rutinleri vardır: her kullanıcının günün her dilimi (sabah, gündüz, akşam,
+    gece) için bir alışkanlık içeriği olur ve o dilimde çoğu zaman onu açar.
   * Düzenli kullanım stresi zamanla düşürür; fayda, geri bildirim ve süreyle orantılıdır.
 
 Sentetik kullanıcıların e-postaları @synthetic.relaxify ile biter ve tek komutla silinebilir.
@@ -69,39 +71,53 @@ PERSONAS = {
         share=0.30, base_stress=24, weekday_effect=3, weekend_effect=-4, activity=0.55,
         hours=[(12.5, 0.3, 0.8), (21.0, 0.7, 1.3)],
         prefs={"Breathing": 1.4, "Meditation": 1.0, "Music": 1.0, "Game": 0.4},
-        responsiveness=1.0, busy_period_boost=4,
+        responsiveness=1.0, busy_period_boost=4, routine_rate=0.45,
     ),
     "student": dict(
         share=0.25, base_stress=20, weekday_effect=1, weekend_effect=-2, activity=0.45,
         hours=[(16.0, 0.3, 2.0), (23.0, 0.7, 1.3)],
         prefs={"Breathing": 0.6, "Meditation": 0.6, "Music": 1.4, "Game": 1.7},
-        responsiveness=0.7, busy_period_boost=7,  # sınav haftası
+        responsiveness=0.7, busy_period_boost=7, routine_rate=0.30,  # boost: sınav haftası
     ),
     "morning_meditator": dict(
         share=0.15, base_stress=15, weekday_effect=1, weekend_effect=-1, activity=0.8,
         hours=[(7.0, 0.8, 0.9), (21.5, 0.2, 1.0)],
         prefs={"Breathing": 0.9, "Meditation": 2.2, "Music": 0.6, "Game": 0.2},
-        responsiveness=1.3, busy_period_boost=2,
+        responsiveness=1.3, busy_period_boost=2, routine_rate=0.60,
     ),
     "poor_sleeper": dict(
         share=0.15, base_stress=22, weekday_effect=2, weekend_effect=-1, activity=0.6,
         hours=[(23.5, 0.85, 1.0), (14.0, 0.15, 2.0)],
         prefs={"Breathing": 0.8, "Meditation": 1.3, "Music": 1.6, "Game": 0.3},
-        responsiveness=0.9, busy_period_boost=3,
+        responsiveness=0.9, busy_period_boost=3, routine_rate=0.50,
     ),
     "casual": dict(
         share=0.15, base_stress=17, weekday_effect=1, weekend_effect=-2, activity=0.2,
         hours=[(15.0, 1.0, 4.0)],
         prefs={"Breathing": 0.7, "Meditation": 0.5, "Music": 1.5, "Game": 1.0},
-        responsiveness=0.6, busy_period_boost=2,
+        responsiveness=0.6, busy_period_boost=2, routine_rate=0.20,
     ),
 }
+# routine_rate: o gün dilimindeki alışkanlık içeriğini açma olasılığı.
 
 # Kategori bazında stres azaltıcı etki (görece). Meditasyon ve nefes daha etkili varsayıldı.
 CATEGORY_BENEFIT = {"Breathing": 0.8, "Meditation": 1.0, "Music": 0.5, "Game": 0.3}
 
 # Rastgele (bağlamdan bağımsız) içerik seçme olasılığı: keşif davranışı ve gürültü.
-EXPLORATION_RATE = 0.10
+EXPLORATION_RATE = 0.05
+
+# Gün dilimleri ve rutin içeriği belirlerken kullanılan temsili saat.
+DAY_SLOTS = {"morning": 8, "day": 14, "evening": 20, "night": 23}
+
+
+def day_slot(hour: int) -> str:
+    if 5 <= hour <= 10:
+        return "morning"
+    if 11 <= hour <= 17:
+        return "day"
+    if 18 <= hour <= 21:
+        return "evening"
+    return "night"
 
 # Birikmiş faydanın günlük sönümü ve stres skoruna etkisi.
 BENEFIT_DECAY = 0.85
@@ -221,6 +237,7 @@ class SimUser:
     end_day: int
     taste: dict                      # içerik başına kişisel zevk çarpanı (gürültü)
     busy_days: set = field(default_factory=set)
+    routine: dict = field(default_factory=dict)  # gün dilimi -> alışkanlık içeriği
     rows: dict = field(default_factory=lambda: defaultdict(list))
 
 
@@ -280,6 +297,10 @@ class Generator:
                 taste={c.id: math.exp(self.rng.gauss(0, 0.4)) for c in self.contents},
                 busy_days=busy,
             ))
+            u = users[-1]
+            for slot, hour in DAY_SLOTS.items():
+                ctx = Context(stress=u.base_stress, hour=hour, weekday=2)
+                u.routine[slot] = self.choose_content(u, ctx, allow_routine=False, allow_explore=False)
         return users
 
     # --- bir kullanıcının tüm geçmişi ---------------------------------------
@@ -325,8 +346,10 @@ class Generator:
 
         self.favorites_and_goals(u, usage)
 
-    def choose_content(self, u: SimUser, ctx: Context) -> ContentItem:
-        if self.rng.random() < EXPLORATION_RATE:
+    def choose_content(self, u: SimUser, ctx: Context, allow_routine=True, allow_explore=True) -> ContentItem:
+        if allow_routine and self.rng.random() < u.persona["routine_rate"]:
+            return u.routine[day_slot(ctx.hour)]
+        if allow_explore and self.rng.random() < EXPLORATION_RATE:
             return self.rng.choice(self.contents)
         cw = category_weights(u.persona, ctx)
         cats = [c for c in cw if self.by_category.get(c)]
