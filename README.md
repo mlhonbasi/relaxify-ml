@@ -27,57 +27,87 @@ ve yeni modelin belleğe yüklenmesi burada yapılır.
 
 ## Özellikler
 
-- **`POST /predict`** — kategori, süre, saat/gün ve son stres skoruna göre
-  bir içerik önerisi (`recommendedContentId`) döndürür.
-- **`POST /predict-stress`** — benzer girdilerle (+ önceki stres skoru,
-  günlük oturum sayısı, ortalama günlük stres) bir stres skoru tahmini
-  döndürür.
+- **`POST /predict`** — `{"userId": "..."}` alır; kullanıcının şu an en
+  olası açacağı aktif içerikleri olasılıklarıyla, sıralı döner.
+- **`POST /predict-stress`** — `{"userId": "..."}` alır; kullanıcı şimdi test
+  çözse beklenen PSS-10 skorunu (0–40) döner. Hiç testi yoksa `422`.
+- **`GET /metrics`** — son eğitimlerin metrikleri, baseline'larla birlikte.
 - **`GET /health`** — servisin ve hangi modellerin yüklü olduğunun durumu.
   Model dosyaları henüz yoksa servis yine açılır; ilgili tahmin uç noktası
   eğitim yapılana kadar `503` döner.
 - **`POST /train`** / **`POST /train-stress`** — ilgili hattı baştan sona
-  çalıştırır (veri çek → hazırla → eğit), yeni modeli belleğe yükler ve
+  çalıştırır (veriyi oku → özellikleri çıkar → eğit ve değerlendir), yeni modeli belleğe yükler ve
   değerlendirme metriklerini döner. Veri yetersizse `422`, başka bir eğitim
   sürüyorsa `409` döner; bu durumlarda eski model (varsa) yerinde kalır.
 - **`POST /reload-model`** / **`POST /reload-stress-model`** — modelleri
   diskten yeniden yükler; retrain sonrası uygulamayı yeniden başlatmadan
   güncel modele geçmeyi sağlar.
-- **İki bağımsız eğitim hattı** (`content_recommendation/`,
-  `stress_prediction/`) — her biri kendi `pull_data.py` →
-  `prepare_dataset.py` → `train_model.py` sırasını izler.
 
 ## Mimari
 
 ```
-pull_data.py         → veritabanından ham veriyi çekip CSV'ye yazar
-prepare_dataset.py   → özellik mühendisliği yapar, X/y CSV'lerini üretir
-train_model.py       → modeli eğitir, .pkl olarak kaydeder, metrikleri döner
-pipeline.py          → üç adımı sırayla çalıştırır (her model için bir fonksiyon)
-app.py               → modelleri servis eder; /train uçları pipeline.py'yi çağırır
-train.py             → aynı hattı komut satırından çalıştırır
+data.py        → veritabanından okur, zamanları yerel saate, kategorileri sabit kodlara çevirir
+features.py    → özellikler; eğitimde ve tahminde AYNI fonksiyonlar kullanılır
+evaluation.py  → zamana göre bölme, top-k ve regresyon metrikleri
+content_recommendation/model.py, stress_prediction/model.py → eğitim, değerlendirme, tahmin
+pipeline.py    → oku → özellik çıkar → eğit/değerlendir → kaydet
+app.py         → modelleri servis eder; /train uçları pipeline.py'yi çağırır
+train.py       → aynı hattı komut satırından çalıştırır
 ```
 
-- **`content_recommendation/`** — `XGBClassifier` ile, kullanıcının
-  geçmişine göre en olası içeriği (ContentId) sınıflandırır.
-- **`stress_prediction/`** — `XGBRegressor` ile bir sonraki stres skorunu
-  regresyon olarak tahmin eder.
-- **`app.py`** — her iki modeli de başlangıçta `joblib` ile belleğe yükler;
-  `/predict` ve `/predict-stress` bu modelleri kullanır. `/train` uçları
-  eğitimi süreç içinde çalıştırır (aynı anda tek eğitim, bir kilitle) ve
-  ardından yeni modeli yükler.
+### Tasarım kararları
 
-Çekilen CSV'ler ve eğitilmiş modeller `artifacts/` altında tutulur
-(`ARTIFACTS_DIR` ile değiştirilebilir; Docker'da bir volume'a bağlıdır).
+- **Özellikler tek yerde hesaplanır.** Backend sadece kullanıcı kimliğini
+  gönderir; servis kullanıcının geçmişini veritabanından okuyup özellikleri
+  eğitimdeki kodla üretir. İlk sürümde tahmin girdileri backend'de (C#)
+  ayrıca hesaplanıyordu ve kategori kodları, haftanın günü, saat dilimi iki
+  tarafta farklıydı (training-serving skew).
+- **Sızıntı yok.** Her özellik, hesaplandığı andan önceki veriden üretilir.
+  İlk sürümde öneri modeli önerilecek içeriğin kendi kategorisini ve oturum
+  bitince bilinen süreyi; stres modeli de hedef skoru içeren günlük
+  ortalamayı girdi olarak görüyordu.
+- **Zamana göre bölme.** Model eski kayıtlarla eğitilip en yeni %20'lik
+  dönemde test edilir; gerçekte de geçmişten öğrenip geleceği tahmin eder.
+- **Baseline kıyası.** Her eğitim, modelin sonucunu basit yöntemlerle yan
+  yana raporlar; model bunları geçmiyorsa karmaşıklığa değmez.
 
-Veri çekme script'leri veritabanına doğrudan `psycopg2` ile bağlanır;
-üretilen CSV/`.pkl` dosyaları git'e dahil değildir (bkz. Notlar).
+### Modeller
+
+- **İçerik önerisi (aday sıralama, `XGBClassifier`)** — her kullanım anı bir
+  olay; olayda katalogdaki her içerik bir aday satırıdır (açılan = 1). Özellikler:
+  bağlam (yerel saat, gün, son stres skoru, bugünkü oturum sayısı) ve
+  kullanıcının o içerikle/kategorisiyle geçmişi (kullanım payı, aynı gün
+  dilimindeki payı, son kullanımdan bu yana geçen süre, rahatladım oranı).
+  Geçmişi olmayan kullanıcıya bağlamla öneri yapılır (cold start).
+  Metrik: top-1/top-3. Baseline: en popüler içerik, kullanıcının en çok açtığı içerik.
+- **Stres tahmini (`XGBRegressor`)** — hedef her zaman bir sonraki testin
+  skorudur. Özellikler: önceki skorlar ve kullanıcı ortalaması, önceki testten
+  bu yana geçen süre, aradaki kullanım (oturum, kategori bazında dakika,
+  geri bildirim, meditasyonda odak kaybı), son 7 günün kullanımı, gün/saat.
+  Metrik: MAE, RMSE, R². Baseline: önceki skor, kullanıcı ortalaması.
+
+### Sonuçlar (sentetik veri, 200 kullanıcı, 8 hafta, zamana göre bölme)
+
+| Model | Baseline | Model |
+|---|---|---|
+| Öneri (27 içerik) top-1 / top-3 | en popüler: 0.10 / 0.24 · kullanıcının en çok açtığı: 0.37 / 0.55 | **0.47 / 0.60** |
+| Stres MAE / R² | önceki skor: 3.99 / 0.45 · kullanıcı ortalaması: 3.43 / 0.61 | **2.98 / 0.70** |
+
+Sentetik veride kusursuz bir modelin (gerçek seçim olasılıklarını bilen)
+ulaşabileceği top-1 ~0.49'dur; öneri modeli bu tavana yakındır.
+
+Her eğitim `artifacts/<model>/` altına `model.pkl`, `metrics.json`,
+`metrics_history.jsonl` (tüm eğitimlerin kaydı) ve incelemek için
+`dataset.csv` yazar (`ARTIFACTS_DIR` ile değiştirilebilir; Docker'da bir
+volume'a bağlıdır). Paket sürümleri `requirements.txt`'te sabitlidir;
+farklı sürümler farklı sonuç ve hata üretebiliyordu.
 
 ## Teknoloji Yığını
 
 | Katman | Teknoloji |
 |---|---|
 | API | Flask |
-| Model | scikit-learn (`LabelEncoder`), XGBoost (`XGBClassifier`, `XGBRegressor`) |
+| Model | XGBoost (`XGBClassifier`, `XGBRegressor`), scikit-learn (metrikler) |
 | Veri işleme | pandas, NumPy |
 | Veritabanı erişimi | psycopg2 (PostgreSQL) |
 | Konfigürasyon | python-dotenv (`.env`) |
@@ -87,22 +117,19 @@ Veri çekme script'leri veritabanına doğrudan `psycopg2` ile bağlanır;
 ```
 relaxify-ml/
 ├── app.py                          # Flask API — /predict, /predict-stress, /train, /reload-*, /health
-├── pipeline.py                     # Eğitim hatları (pull → prepare → train)
+├── data.py                         # Veritabanından okuma, saat dilimi, kategori kodları
+├── features.py                     # Özellikler (eğitim ve tahmin ortak)
+├── evaluation.py                   # Zamana göre bölme ve metrikler
+├── pipeline.py                     # Eğitim hatları (oku → özellik → eğit → kaydet)
 ├── train.py                        # Eğitimi komut satırından çalıştırma
 ├── settings.py                     # Ortak ayarlar: artifacts klasörü, DB bağlantısı
 ├── synthetic_data.py               # Davranış varsayımlarıyla sentetik kullanıcı verisi üretir
 ├── Dockerfile
 ├── requirements.txt
 ├── .env.example                    # Beklenen ortam değişkenleri (gerçek .env git'e dahil değil)
-├── content_recommendation/
-│   ├── pull_data.py                  # DB'den ham veri çeker
-│   ├── prepare_dataset.py             # X_features.csv / y_labels.csv üretir
-│   └── train_model.py                 # recommendation_model.pkl / label_encoder.pkl üretir
-├── stress_prediction/
-│   ├── pull_data.py
-│   ├── prepare_dataset.py
-│   └── train_model.py
-└── artifacts/                      # Üretilen CSV ve modeller (git'e dahil değil)
+├── content_recommendation/model.py # Öneri modeli: eğitim, değerlendirme, tahmin
+├── stress_prediction/model.py      # Stres modeli: eğitim, değerlendirme, tahmin
+└── artifacts/                      # Modeller, metrikler, veri setleri (git'e dahil değil)
 ```
 
 ## Gereksinimler
@@ -160,7 +187,12 @@ Veri rastgele değil, açıkça yazılmış davranış varsayımlarıyla üretil
   birikmiş faydası. PSS-10 skoru bunun gürültülü bir ölçümüdür.
 - İçerik seçimi bağlama bağlıdır: stres yüksekken nefes ve meditasyon, gece
   uyku içerikleri, mesai saatinde odak içerikleri, hafta sonu oyunlar.
-  Kişisel zevk ve %10 keşif davranışı gürültü olarak eklenir.
+  Kişisel zevk ve %5 keşif davranışı gürültü olarak eklenir.
+- İnsanların rutinleri vardır: her kullanıcının günün her dilimi (sabah,
+  gündüz, akşam, gece) için bir alışkanlık içeriği olur ve personasına göre
+  değişen bir olasılıkla o dilimde onu açar. (İlk sürümde rutin yoktu; veri o
+  kadar rastgeleydi ki gerçek olasılıkları bilen kusursuz bir model bile
+  top-1'de ancak 0.18'e ulaşabiliyordu.)
 
 Varsayımlar dosyanın başında tablolar halinde durur. Aynı `--seed` aynı veriyi
 üretir. Sentetik hesapların e-postaları `@synthetic.relaxify` ile biter
