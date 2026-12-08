@@ -1,67 +1,45 @@
 import os
 import threading
 
-from flask import Flask, request, jsonify
 import joblib
-import numpy as np
+from flask import Flask, jsonify, request
 
 import pipeline
-from content_recommendation import train_model as rec_train
-from settings import ARTIFACTS_DIR, InsufficientDataError
-from stress_prediction import train_model as stress_train
+from content_recommendation import model as rec_model
+from data import load_snapshot, now_local
+from features import UserHistory
+from settings import InsufficientDataError
+from stress_prediction import model as stress_model
 
-# Flask uygulaması
 app = Flask(__name__)
 
-RECOMMENDATION_DIR = os.path.join(ARTIFACTS_DIR, pipeline.RECOMMENDATION_DIR_NAME)
-STRESS_DIR = os.path.join(ARTIFACTS_DIR, pipeline.STRESS_DIR_NAME)
-RECOMMENDATION_MODEL_PATH = os.path.join(RECOMMENDATION_DIR, rec_train.MODEL_FILE)
-LABEL_ENCODER_PATH = os.path.join(RECOMMENDATION_DIR, rec_train.ENCODER_FILE)
-STRESS_MODEL_PATH = os.path.join(STRESS_DIR, stress_train.MODEL_FILE)
-
-# Aynı anda tek eğitim: iki istek aynı CSV/PKL dosyalarına yazmasın.
+# Aynı anda tek eğitim: iki istek aynı model dosyalarına yazmasın.
 _training_lock = threading.Lock()
 
-model = None
-label_encoder = None
-stress_model = None
+# Belleğe yüklü modeller: {"model": ..., "features": [...], ...} ya da None.
+_models = {pipeline.RECOMMENDATION_DIR_NAME: None, pipeline.STRESS_DIR_NAME: None}
 
 
-def load_recommendation_model():
-    """Öneri modelini diskten yükler. Model henüz eğitilmediyse None bırakır."""
-    global model, label_encoder
-    if os.path.exists(RECOMMENDATION_MODEL_PATH) and os.path.exists(LABEL_ENCODER_PATH):
-        model = joblib.load(RECOMMENDATION_MODEL_PATH)
-        label_encoder = joblib.load(LABEL_ENCODER_PATH)
-        return True
-    model, label_encoder = None, None
-    return False
+def _load(name: str) -> bool:
+    """Modeli diskten yükler. Henüz eğitilmediyse None bırakır."""
+    path = pipeline.model_path(name)
+    _models[name] = joblib.load(path) if os.path.exists(path) else None
+    return _models[name] is not None
 
 
-def load_stress_model():
-    """Stres modelini diskten yükler. Model henüz eğitilmediyse None bırakır."""
-    global stress_model
-    if os.path.exists(STRESS_MODEL_PATH):
-        stress_model = joblib.load(STRESS_MODEL_PATH)
-        return True
-    stress_model = None
-    return False
+# Model dosyaları yoksa servis yine de açılır; ilgili tahmin uçları 503 döner.
+for _name in _models:
+    if not _load(_name):
+        print(f"[Flask] '{_name}' modeli bulunamadı, eğitim sonrasına kadar tahmin 503 döner.")
 
 
-# Model dosyaları yoksa servis yine de açılır; ilgili uç noktalar 503 döner.
-if not load_recommendation_model():
-    print("[Flask] Öneri modeli bulunamadı, /predict eğitim sonrasına kadar 503 döner.")
-if not load_stress_model():
-    print("[Flask] Stres modeli bulunamadı, /predict-stress eğitim sonrasına kadar 503 döner.")
-
-
-def _run_training(train_fn, reload_fn, label):
-    """Eğitimi çalıştırır, başarılıysa yeni modeli belleğe yükler ve HTTP yanıtı döner."""
+def _run_training(train_fn, name: str, label: str):
+    """Eğitimi çalıştırır, başarılıysa yeni modeli belleğe yükler ve metrikleri döner."""
     if not _training_lock.acquire(blocking=False):
         return jsonify({"error": "Zaten devam eden bir eğitim var."}), 409
     try:
         metrics = train_fn()
-        reload_fn()
+        _load(name)
         print(f"[Flask] {label} eğitildi ve yüklendi: {metrics}")
         return jsonify({"message": f"{label} eğitildi ve yüklendi.", "metrics": metrics})
     except InsufficientDataError as e:
@@ -73,110 +51,97 @@ def _run_training(train_fn, reload_fn, label):
         _training_lock.release()
 
 
+def _user_history(user_id: str):
+    """Tek kullanıcının geçmişi; özellikler eğitimdekiyle aynı koddan hesaplanır."""
+    snapshot = load_snapshot(user_id)
+    history = UserHistory(snapshot.logs, snapshot.tests, snapshot.feedback, snapshot.focus)
+    return snapshot, history
+
+
+def _user_id_from_request():
+    data = request.get_json(silent=True) or {}
+    return str(data.get("userId") or "").strip() or None
+
+
 @app.route("/train", methods=["POST"])
 def train_recommendation():
-    return _run_training(pipeline.train_recommendation, load_recommendation_model, "Öneri modeli")
+    return _run_training(pipeline.train_recommendation, pipeline.RECOMMENDATION_DIR_NAME, "Öneri modeli")
 
 
 @app.route("/train-stress", methods=["POST"])
 def train_stress():
-    return _run_training(pipeline.train_stress, load_stress_model, "Stres modeli")
+    return _run_training(pipeline.train_stress, pipeline.STRESS_DIR_NAME, "Stres modeli")
 
 
 @app.route("/health", methods=["GET"])
 def health():
     return jsonify({
         "status": "ok",
-        "recommendationModelLoaded": model is not None,
-        "stressModelLoaded": stress_model is not None,
+        "recommendationModelLoaded": _models[pipeline.RECOMMENDATION_DIR_NAME] is not None,
+        "stressModelLoaded": _models[pipeline.STRESS_DIR_NAME] is not None,
+    })
+
+
+@app.route("/metrics", methods=["GET"])
+def metrics():
+    """Son eğitimlerin metrikleri (baseline kıyaslarıyla)."""
+    return jsonify({
+        "recommendation": pipeline.read_metrics(pipeline.RECOMMENDATION_DIR_NAME),
+        "stress": pipeline.read_metrics(pipeline.STRESS_DIR_NAME),
     })
 
 
 @app.route("/predict", methods=["POST"])
 def predict():
-    if model is None or label_encoder is None:
+    """Girdi: {"userId": "..."}. Çıktı: aktif içerikler arasından en olası öneriler."""
+    bundle = _models[pipeline.RECOMMENDATION_DIR_NAME]
+    if bundle is None:
         return jsonify({"error": "Öneri modeli henüz eğitilmedi."}), 503
+    user_id = _user_id_from_request()
+    if not user_id:
+        return jsonify({"error": "userId gerekli."}), 400
 
-    data = request.get_json(force=True)  # 🔥 force=True ekle
-    print("[Flask] Gelen veri:", data)  #
-    if not data:
-        return jsonify({"error": "Veri alınamadı"}), 400
+    snapshot, history = _user_history(user_id)
+    recommendations = rec_model.recommend(bundle, history, now_local(), snapshot)
+    if not recommendations:
+        return jsonify({"error": "Önerilebilecek aktif içerik yok."}), 404
+    return jsonify({"recommendations": recommendations})
 
-    try:
-        # Gerekli alanlar
-        category = int(data["categoryEncoded"])
-        duration = int(data["durationInSeconds"])
-        hour = int(data["hour"])
-        day = int(data["dayofweek"])
-        stress = int(data["lastStressScore"])
-
-
-        # Feature array oluştur
-        input_data = np.array([[category, duration, hour, day, stress]])
-
-        # Tahmin et
-        predicted_label = model.predict(input_data)[0]
-
-        # Label index → ContentId çevir
-        recommended_content_id = label_encoder.inverse_transform([predicted_label])[0]
-
-        return jsonify({"recommendedContentId": recommended_content_id})
-
-    except Exception as e:
-        return jsonify({"error": str(e)}), 400
-
-@app.route("/reload-model", methods=["POST"])
-def reload_model():
-    try:
-        if not load_recommendation_model():
-            return jsonify({"error": "Model dosyası bulunamadı."}), 404
-        print("Model ve encoder yeniden yüklendi.")
-        return jsonify({"message": "Model yeniden yüklendi."})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
 
 @app.route("/predict-stress", methods=["POST"])
 def predict_stress():
-    if stress_model is None:
+    """Girdi: {"userId": "..."}. Çıktı: kullanıcı şimdi test çözse beklenen PSS-10 skoru."""
+    bundle = _models[pipeline.STRESS_DIR_NAME]
+    if bundle is None:
         return jsonify({"error": "Stres modeli henüz eğitilmedi."}), 503
+    user_id = _user_id_from_request()
+    if not user_id:
+        return jsonify({"error": "userId gerekli."}), 400
 
-    data = request.get_json(force=True)
-    print("[Flask] Gelen veri (predict-stress):", data)
+    _, history = _user_history(user_id)
+    score = stress_model.predict(bundle, history, now_local())
+    if score is None:
+        return jsonify({"error": "Tahmin için en az bir stres testi sonucu gerekli."}), 422
+    return jsonify({"predictedStressScore": round(score, 1)})
 
-    if not data:
-        return jsonify({"error": "Veri alınamadı"}), 400
 
-    try:
-        input_data = np.array([[
-            data["categoryEncoded"],
-            data["durationInSeconds"],
-            data["hour"],
-            data["dayofweek"],
-            data["previousStressScore"],
-            data["sessionCountToday"],
-            data["averageDailyStress"]
-        ]])
+@app.route("/reload-model", methods=["POST"])
+def reload_model():
+    if not _load(pipeline.RECOMMENDATION_DIR_NAME):
+        return jsonify({"error": "Model dosyası bulunamadı."}), 404
+    return jsonify({"message": "Öneri modeli yeniden yüklendi."})
 
-        predicted_score = stress_model.predict(input_data)[0]
-        return jsonify({"predictedStressScore": round(float(predicted_score), 2)})
 
-    except Exception as e:
-        return jsonify({"error": str(e)}), 400
-
-# 🔁 Stres modeli reload
 @app.route("/reload-stress-model", methods=["POST"])
 def reload_stress_model():
-    try:
-        if not load_stress_model():
-            return jsonify({"error": "Model dosyası bulunamadı."}), 404
-        print("✅ Stres modeli yeniden yüklendi.")
-        return jsonify({"message": "Stres modeli yeniden yüklendi."})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
+    if not _load(pipeline.STRESS_DIR_NAME):
+        return jsonify({"error": "Model dosyası bulunamadı."}), 404
+    return jsonify({"message": "Stres modeli yeniden yüklendi."})
+
 
 if __name__ == "__main__":
-    # Container içinde dışarıdan erişilebilmesi için varsayılan host 0.0.0.0 değil,
-    # ortam değişkeniyle seçilir; yerelde eskisi gibi 127.0.0.1:5000.
+    # Container içinde dışarıdan erişilebilmesi için host ortam değişkeniyle seçilir;
+    # yerelde varsayılan 127.0.0.1:5000.
     app.run(
         host=os.environ.get("FLASK_HOST", "127.0.0.1"),
         port=int(os.environ.get("FLASK_PORT", "5000")),
